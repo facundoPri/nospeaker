@@ -28,7 +28,8 @@ One command. About a minute and a half. No speakers used.
 [ hands off the glass ]  until it asks you to touch it
 ```
 
-**Space** skips a part. **q** or **Ctrl-C** goes to the end.
+The show opens in a menu: **↑/↓** or **←/→** chooses a demo, **return** starts it, and **esc** comes back.
+**Space** skips a part, **-/+** changes the trackpad volume, and **q** or **Ctrl-C** goes to the end.
 
 ## 02 / run it
 
@@ -64,6 +65,7 @@ cd nospeaker
 ./nospeaker "hello there"            say anything
 ./nospeaker --voice Daniel "hello"   in another macOS voice
 ./nospeaker --sweep                  a rising tone, 100 Hz to 4 kHz
+./nospeaker --volume 0.4             start quieter, at 40%
 
 --dark                               white on black
 --plain                              no visuals, plain text

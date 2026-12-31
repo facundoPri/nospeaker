@@ -7,7 +7,7 @@
 //   nospeaker                      the show: about a minute and a half, in the terminal
 //   nospeaker "any words"          say something
 //   nospeaker --sweep              a rising tone from 100 Hz to 4 kHz
-//   options                        --voice <name> (any voice from `say -v '?'`), --dark, --plain, --external
+//   options                        --voice <name> (any voice from `say -v '?'`), --volume <0-1>, --dark, --plain, --external
 //
 // How it talks: macOS's own voice (`say`) speaks the line into memory. Every 10 ms, linear prediction finds
 // the voice's two strongest resonances (formants), its loudness and its pitch. The motor plays those two
@@ -31,8 +31,27 @@ var keyPressed = false
 /// Leaving goes through the credits: the first Ctrl-C (or q, or esc) jumps there, the next one exits.
 var jumpToCredits = false
 var inCredits = false
+
+enum NavRequest { case none, menu, next, previous }
+let navLock = NSLock()
+var navRequestValue = NavRequest.none
+func navigationRequest() -> NavRequest { navLock.lock(); defer { navLock.unlock() }; return navRequestValue }
+func requestNavigation(_ request: NavRequest) {
+    navLock.lock()
+    if navRequestValue == .none { navRequestValue = request }
+    navLock.unlock()
+}
+func clearNavigation() { navLock.lock(); navRequestValue = .none; navLock.unlock() }
+func takeNavigation() -> NavRequest {
+    navLock.lock()
+    defer { navLock.unlock() }
+    let request = navRequestValue
+    navRequestValue = .none
+    return request
+}
+
 func requestEnd() { if inCredits || jumpToCredits { stopRequested = true } else { jumpToCredits = true } }
-func interrupted() -> Bool { stopRequested || skipRequested || jumpToCredits }
+func interrupted() -> Bool { stopRequested || skipRequested || jumpToCredits || navigationRequest() != .none }
 
 var timebase = mach_timebase_info_data_t()
 mach_timebase_info(&timebase)
@@ -176,6 +195,18 @@ func openMotor() -> CFTypeRef {
 var motor: CFTypeRef?
 var motorPointer: UnsafeMutableRawPointer?
 
+let volumeLock = NSLock()
+var volumeValue = 1.0
+func masterVolume() -> Double { volumeLock.lock(); defer { volumeLock.unlock() }; return volumeValue }
+func setMasterVolume(_ volume: Double) {
+    let clamped = min(1, max(0, volume))
+    volumeLock.lock()
+    volumeValue = clamped
+    volumeLock.unlock()
+    live { $0.volume = clamped }
+}
+func adjustMasterVolume(_ delta: Double) { setMasterVolume(masterVolume() + delta) }
+
 /// Plays tones (Hz, relative strength) together for `ms` at overall `level` (0…1). Strengths are scaled to
 /// add up to 1: past that is louder, but the driver starts stalling on long runs.
 func play(_ tones: [(hz: Double, amp: Double)], ms: Double, level: Float) {
@@ -186,11 +217,12 @@ func play(_ tones: [(hz: Double, amp: Double)], ms: Double, level: Float) {
         "Tones": tones.map { ["Type": "Sine", "Amplitude": $0.amp / sum, "DurationMS": ms, "DelayMS": 0.0, "FrequencykHz": $0.hz / 1000] },
     ]
     guard let act = actuationCreate!(shape as CFDictionary, 0) else { return }
-    _ = actuationPlay!(act, motorPointer, 0, min(1, max(0, level)), 0)
+    let outputLevel = min(1, max(0, Double(level))) * masterVolume()
+    _ = actuationPlay!(act, motorPointer, 0, Float(outputLevel), 0)
     Unmanaged<AnyObject>.fromOpaque(act).release()
     let first = tones[0].hz
     live {
-        $0.actuations += 1; $0.hz = first; $0.level = Double(level); $0.lastPlay = now()
+        $0.actuations += 1; $0.hz = first; $0.level = outputLevel; $0.lastPlay = now()
     }
 }
 
@@ -463,13 +495,15 @@ func voiceTones(_ f: Frame) -> [(hz: Double, amp: Double)] {
 
 // MARK: - Live state shared with the screen
 
-enum Scene { case intro, heart, sweep, talk, sing, beat, rap, yourTurn, touch, say, outro }
+enum Scene { case menu, intro, heart, sweep, talk, sing, beat, rap, yourTurn, touch, say, outro }
 
 struct LiveState {
     var scene: Scene = .intro
     var part = 1
     var partName = "LOADING"
     var hz = 0.0, level = 0.0, lastPlay = -9.0
+    var volume = 1.0
+    var menuIndex = 0, menuAccepted = false
     var f0 = 0.0, f1 = 0.0, f2 = 0.0
     var caption = "", captionStart = 0.0, captionDur = 1.0
     var kick = -9.0, snare = -9.0, hat = -9.0
@@ -492,6 +526,22 @@ func live(_ f: (inout LiveState) -> Void) { liveLock.lock(); f(&liveState); live
 func snapshot() -> LiveState { liveLock.lock(); defer { liveLock.unlock() }; return liveState }
 
 let partCount = 10
+
+enum ShowPart { case heart, firstWords, sweep, melody, beatRap, yourTurn, touch, sayAnything }
+struct ShowPartInfo { let id: ShowPart; let menuTitle: String; let detail: String }
+let showParts = [
+    ShowPartInfo(id: .heart, menuTitle: "WAKING UP", detail: "the motor's heartbeat"),
+    ShowPartInfo(id: .firstWords, menuTitle: "FIRST WORDS", detail: "hello, from under the glass"),
+    ShowPartInfo(id: .sweep, menuTitle: "SWEEP", detail: "100 hz to 4 khz"),
+    ShowPartInfo(id: .melody, menuTitle: "MELODY", detail: "a small hook in the clean octave"),
+    ShowPartInfo(id: .beatRap, menuTitle: "BEAT + RAP", detail: "drums, bass and one robotic line"),
+    ShowPartInfo(id: .yourTurn, menuTitle: "YOUR TURN", detail: "a warning before you play"),
+    ShowPartInfo(id: .touch, menuTitle: "TOUCH TO PLAY", detail: "slide your finger for pitch"),
+    ShowPartInfo(id: .sayAnything, menuTitle: "SAY ANYTHING", detail: "type a line, it says it"),
+]
+struct MenuEntry { let title: String; let detail: String }
+let menuEntries = [MenuEntry(title: "FULL SHOW", detail: "every part, end to end")] + showParts.map { MenuEntry(title: $0.menuTitle, detail: $0.detail) }
+
 /// Moves the show to a new part: what the screen draws, and the part number and name in the status bar.
 func enter(_ scene: Scene, _ part: Int, _ name: String) {
     skipRequested = false
@@ -625,8 +675,8 @@ func groove(bars: Int, rapBar: Int, rap: [Frame], rapText: String) {
     var t = 0.0, next = 0, rapping = false
     var ringing: [Hit] = []
     let start = mach_absolute_time()
-    while t < end && !stopRequested {
-        if (skipRequested && !rapping) || jumpToCredits { break }
+    while t < end && !stopRequested && navigationRequest() == .none {
+        if skipRequested || jumpToCredits { break }
         while next < hits.count, hits[next].t <= t + 0.0005 {
             let h = hits[next]
             ringing.append(h)
@@ -763,7 +813,7 @@ let saySuggestions = ["can you hear me?", "please stop clicking me", "this is no
 func saySuggestion(at t: Double) -> String { saySuggestions[Int(t / 3) % saySuggestions.count] }
 
 /// Say anything: you type a line and the trackpad says it. Up to five lines; return on an empty line or esc
-/// goes to the credits, and so do 25 seconds without typing.
+/// finishes the part, and so do 25 seconds without typing.
 func sayAnything() {
     for _ in 0..<5 where !stopRequested && !jumpToCredits {
         live { $0.inputActive = true; $0.inputText = ""; $0.inputSubmitted = false; $0.sayStatus = "typing"; $0.caption = "" }
@@ -1021,6 +1071,7 @@ func draw(_ cv: Canvas, _ s: LiveState, _ t: Double) {
 
 
     switch s.scene {
+    case .menu: drawMenu(cv, s, t)
     case .heart: drawHeart(cv, s, t)
     case .sweep: drawSweep(cv, s, t)
     case .talk: drawTalk(cv, s, t)
@@ -1034,9 +1085,14 @@ func draw(_ cv: Canvas, _ s: LiveState, _ t: Double) {
     }
 
     // Status bar: the part, the motor, and the proof.
-    let badge = String(format: " %02d/%02d ", s.part, partCount)
-    cv.text(1, 21, badge, paperC, bg: inkC, bold: true)
-    cv.text(1 + badge.count + 1, 21, s.partName, inkC, bold: true)
+    if s.scene == .menu {
+        cv.text(1, 21, " MENU ", paperC, bg: inkC, bold: true)
+        cv.text(8, 21, "choose a demo", inkC, bold: true)
+    } else {
+        let badge = String(format: " %02d/%02d ", s.part, partCount)
+        cv.text(1, 21, badge, paperC, bg: inkC, bold: true)
+        cv.text(1 + badge.count + 1, 21, s.partName, inkC, bold: true)
+    }
     let active = t - s.lastPlay < 0.08
     cv.text(24, 21, "motor", dimC)
     cv.text(30, 21, active ? String(format: "%4.0f hz", s.hz) : "idle", active ? inkC : dimC, bold: active)
@@ -1046,13 +1102,32 @@ func draw(_ cv: Canvas, _ s: LiveState, _ t: Double) {
         let blink = !muted && Int(t * 2.5) % 2 == 0
         cv.text(79 - chip.count, 21, chip, blink ? inkC : paperC, bg: blink ? faintC : inkC, bold: true)
     }
-    cv.text(2, 22, "space skip · q end", faintC)
+    if s.scene == .menu {
+        cv.text(2, 22, "↑/↓ choose · return start · -/+ volume · q end", faintC)
+    } else {
+        cv.text(2, 22, "space skip · ←/→ part · esc menu · -/+ vol · q end", faintC)
+    }
+    let volumeText = String(format: "vol %3.0f%%", s.volume * 100)
+    cv.text(80 - volumeText.count - 1, 22, volumeText, s.volume < 0.01 ? dimC : inkC, bold: true)
     // Scroller.
     let chars = Array(scrollText)
     for x in 0..<80 {
         let c = chars[(x + marquee) % chars.count]
         cv.put(x, 23, c, shimmer((x + marquee) / 2), bold: true)
     }
+}
+
+func drawMenu(_ cv: Canvas, _ s: LiveState, _ t: Double) {
+    cv.text(6, 10, "▸ CHOOSE A DEMO", inkC, bold: true)
+    for (i, item) in menuEntries.enumerated() {
+        let y = 11 + i
+        let selected = i == s.menuIndex
+        let number = String(format: " %d ", i + 1)
+        cv.text(6, y, number, selected ? paperC : dimC, bg: selected ? inkC : faintC, bold: selected)
+        cv.text(10, y, item.title, selected ? paperC : inkC, bg: selected ? inkC : paperC, bold: true)
+        cv.text(28, y, item.detail, selected ? bodyC : dimC)
+    }
+    cv.text(6, 20, "the original screens are unchanged; esc comes back here", dimC)
 }
 
 func drawSplash(_ cv: Canvas, _ s: LiveState, _ t: Double) {
@@ -1288,7 +1363,7 @@ func drawSay(_ cv: Canvas, _ s: LiveState, _ t: Double) {
     default:
         if s.sayCount > 0 { cv.text(6, 16, "type another one, or finish below", midC) }
     }
-    let finish = "when you're done, press  ESC  to see the credits"
+    let finish = "when you're done, press  ESC  to finish"
     cv.text(6, 19, finish, inkC, bold: true)
     if let r = finish.range(of: " ESC ") {
         cv.text(6 + finish.distance(from: finish.startIndex, to: r.lowerBound), 19, " ESC ", paperC, bg: inkC, bold: true)
@@ -1370,6 +1445,21 @@ func waitForInput(ms: Int) -> Bool {
     return poll(&fds, 1, Int32(ms)) > 0
 }
 
+func handleArrowKey(_ key: UInt8) {
+    let st = snapshot()
+    if st.waitingForKey { keyPressed = true; return }
+    if st.scene == .menu {
+        let count = menuEntries.count
+        if key == 65 || key == 68 { live { $0.menuIndex = ($0.menuIndex + count - 1) % count } }
+        if key == 66 || key == 67 { live { $0.menuIndex = ($0.menuIndex + 1) % count } }
+        return
+    }
+    if key == 67 { requestNavigation(.next) }
+    if key == 68 { requestNavigation(.previous) }
+    if key == 65 { adjustMasterVolume(0.1) }
+    if key == 66 { adjustMasterVolume(-0.1) }
+}
+
 func startKeys() {
     let th = Thread {
         var c: UInt8 = 0
@@ -1401,19 +1491,45 @@ func startKeys() {
                 continue
             }
             if c == 27 {
-                // Esc alone quits; Esc followed quickly by "[" or "O" is a sequence (a scroll, a click, an
-                // arrow key): read it to its end and ignore it.
-                guard waitForInput(ms: 30) else { requestEnd(); continue }
+                // Esc alone goes back to the menu (or to the credits from the menu). Escape sequences are
+                // arrows, scrolls or clicks; arrows navigate, and the rest are read to their end and ignored.
+                guard waitForInput(ms: 30) else {
+                    let st = snapshot()
+                    if st.waitingForKey { keyPressed = true }
+                    else if st.scene == .menu { requestEnd() }
+                    else { requestNavigation(.menu) }
+                    continue
+                }
                 var next: UInt8 = 0
                 guard read(STDIN_FILENO, &next, 1) == 1 else { continue }
                 if next == UInt8(ascii: "[") || next == UInt8(ascii: "O") {
-                    var b: UInt8 = 0
-                    while waitForInput(ms: 30), read(STDIN_FILENO, &b, 1) == 1 { if (0x40...0x7E).contains(b) { break } }
+                    var b: UInt8 = 0, finalByte: UInt8 = 0
+                    while waitForInput(ms: 30), read(STDIN_FILENO, &b, 1) == 1 {
+                        finalByte = b
+                        if (0x40...0x7E).contains(b) { break }
+                    }
+                    if (65...68).contains(finalByte) { handleArrowKey(finalByte) }
                 }
                 continue
             }
+            if c == UInt8(ascii: "+") || c == UInt8(ascii: "=") { adjustMasterVolume(0.1); continue }
+            if c == UInt8(ascii: "-") || c == UInt8(ascii: "_") { adjustMasterVolume(-0.1); continue }
+
+            let st = snapshot()
+            if st.scene == .menu {
+                if c == 13 || c == 10 || c == UInt8(ascii: " ") {
+                    live { $0.menuAccepted = true }
+                } else if c >= UInt8(ascii: "1") && c <= UInt8(ascii: "9") {
+                    let index = Int(c - UInt8(ascii: "1"))
+                    live { if index < menuEntries.count { $0.menuIndex = index; $0.menuAccepted = true } }
+                } else if c == UInt8(ascii: "q") || c == UInt8(ascii: "Q") {
+                    requestEnd()
+                }
+                continue
+            }
+
             // On the credits, F opens the X profile and stays put; any other key exits.
-            if c == UInt8(ascii: "f") || c == UInt8(ascii: "F"), snapshot().waitingForKey {
+            if c == UInt8(ascii: "f") || c == UInt8(ascii: "F"), st.waitingForKey {
                 let p = Process()
                 p.executableURL = URL(fileURLWithPath: "/usr/bin/open")
                 p.arguments = ["https://x.com/codycollier"]
@@ -1422,15 +1538,161 @@ func startKeys() {
                 live { $0.followOpenedAt = at }
                 continue
             }
-            keyPressed = true
+            if st.waitingForKey { keyPressed = true; continue }
             if c == UInt8(ascii: "q") || c == UInt8(ascii: "Q") { requestEnd() }
             if c == UInt8(ascii: " ") || c == UInt8(ascii: "s") { skipRequested = true }
+            if c == UInt8(ascii: "b") || c == UInt8(ascii: "B") || c == UInt8(ascii: "m") || c == UInt8(ascii: "M") { requestNavigation(.menu) }
+            if c == UInt8(ascii: "n") || c == UInt8(ascii: "N") { requestNavigation(.next) }
+            if c == UInt8(ascii: "p") || c == UInt8(ascii: "P") { requestNavigation(.previous) }
         }
     }
     th.start()
 }
 
 // MARK: - The show
+
+struct ShowScript {
+    let rapLine: String
+    let turnLine: String
+    let byeLine: String
+    let greeting: String
+    let voices: [String: [Frame]]
+}
+
+enum RunMode { case menu, full, single }
+
+func runPart(_ part: ShowPart, script: ShowScript, say: (String) -> Void) {
+    switch part {
+    case .heart:
+        enter(.heart, 2, "WAKING UP")
+        pause(0.3)
+        heartbeat()
+    case .firstWords:
+        enter(.talk, 3, "FIRST WORDS")
+        say("“\(script.greeting)”")
+        pause(0.4)
+        talk(script.voices[script.greeting]!, text: script.greeting)
+        pause(0.9)
+    case .sweep:
+        enter(.sweep, 4, "SWEEP")
+        say("sweep 100 Hz → 4 kHz")
+        pause(0.3)
+        sweep()
+        pause(0.4)
+    case .melody:
+        enter(.sing, 5, "MELODY")
+        say("♪ melody")
+        pause(0.4)
+        sing()
+        pause(0.5)
+    case .beatRap:
+        enter(.beat, 6, "BEAT")
+        say("beat · then rap: “\(script.rapLine)”")
+        groove(bars: 4, rapBar: 2, rap: script.voices[script.rapLine]!, rapText: script.rapLine)
+        pause(0.5)
+    case .yourTurn:
+        enter(.yourTurn, 7, "YOUR TURN")
+        say("“\(script.turnLine)”")
+        pause(0.3)
+        talk(script.voices[script.turnLine]!, text: script.turnLine)
+        pause(0.4)
+    case .touch:
+        enter(.touch, 8, "TOUCH TO PLAY")
+        say("touch the trackpad: slide for pitch (12 s)")
+        touchToPlay()
+    case .sayAnything:
+        enter(.say, 9, "SAY ANYTHING")
+        sayAnything()
+    }
+}
+
+func runOutro(script: ShowScript, visuals: Bool) {
+    guard !stopRequested else { return }
+    jumpToCredits = false
+    inCredits = true
+    enter(.outro, 10, "OUTRO")
+    talk(script.voices[script.byeLine] ?? render(script.byeLine), text: script.byeLine)
+    live { $0.scene = .outro }
+    sparkle()
+    if visuals {
+        keyPressed = false
+        live { $0.waitingForKey = true }
+        while !keyPressed && !stopRequested { usleep(20_000) }
+    } else {
+        pause(1.0)
+    }
+}
+
+func waitForMenuChoice() -> (full: Bool, part: Int)? {
+    while !stopRequested && !jumpToCredits {
+        let st = snapshot()
+        if st.menuAccepted {
+            let index = st.menuIndex
+            live { $0.menuAccepted = false }
+            return index == 0 ? (true, 0) : (false, index - 1)
+        }
+        usleep(20_000)
+    }
+    return nil
+}
+
+func interactiveLoop(script: ShowScript, say: (String) -> Void) {
+    var mode = RunMode.menu
+    var partIndex = 0
+    showLoop: while !stopRequested {
+        if jumpToCredits {
+            runOutro(script: script, visuals: true)
+            return
+        }
+        switch mode {
+        case .menu:
+            clearNavigation()
+            skipRequested = false
+            enter(.menu, 0, "MENU")
+            guard let choice = waitForMenuChoice() else { continue }
+            if choice.full {
+                mode = .full
+                partIndex = 0
+            } else {
+                mode = .single
+                partIndex = max(0, min(showParts.count - 1, choice.part))
+            }
+        case .full, .single:
+            if partIndex >= showParts.count {
+                runOutro(script: script, visuals: true)
+                return
+            }
+            skipRequested = false
+            runPart(showParts[partIndex].id, script: script, say: say)
+            if stopRequested { break showLoop }
+            if jumpToCredits { continue }
+            switch takeNavigation() {
+            case .menu:
+                mode = .menu
+            case .next:
+                partIndex += 1
+                if mode == .single { partIndex %= showParts.count }
+                if mode == .full && partIndex >= showParts.count {
+                    runOutro(script: script, visuals: true)
+                    return
+                }
+            case .previous:
+                if mode == .single { partIndex = (partIndex + showParts.count - 1) % showParts.count }
+                else { partIndex = max(0, partIndex - 1) }
+            case .none:
+                if mode == .full {
+                    partIndex += 1
+                    if partIndex >= showParts.count {
+                        runOutro(script: script, visuals: true)
+                        return
+                    }
+                } else {
+                    mode = .menu
+                }
+            }
+        }
+    }
+}
 
 func show(visuals: Bool) {
     let say = { (s: String) in if !visuals { print(s) } }
@@ -1470,40 +1732,14 @@ func show(visuals: Bool) {
         skipRequested = false
     }
 
-    // 2. It wakes up: a heartbeat, no words yet.
-    if !stopRequested && !jumpToCredits { enter(.heart, 2, "WAKING UP"); pause(0.3); heartbeat() }
-    // 3. Its first words: hello, who it is, what it knows (the reveal).
-    if !stopRequested && !jumpToCredits { enter(.talk, 3, "FIRST WORDS"); say("“\(greeting)”"); pause(0.4); talk(voices[greeting]!, text: greeting); pause(0.9) }
-    // 4. How: the sweep.
-    if !stopRequested && !jumpToCredits { enter(.sweep, 4, "SWEEP"); say("sweep 100 Hz → 4 kHz"); pause(0.3); sweep(); pause(0.4) }
-    // 5. Melody.
-    if !stopRequested && !jumpToCredits { enter(.sing, 5, "MELODY"); say("♪ melody"); pause(0.4); sing(); pause(0.5) }
-    // 6. Beat, then the rap over it.
-    if !stopRequested && !jumpToCredits {
-        enter(.beat, 6, "BEAT"); say("beat · then rap: “\(rapLine)”")
-        groove(bars: 4, rapBar: 2, rap: voices[rapLine]!, rapText: rapLine); pause(0.5)
-    }
-    // 7. Your turn.
-    if !stopRequested && !jumpToCredits { enter(.yourTurn, 7, "YOUR TURN"); say("“\(turnLine)”"); pause(0.3); talk(voices[turnLine]!, text: turnLine); pause(0.4) }
-    // 8. Touch to play.
-    if !stopRequested && !jumpToCredits { enter(.touch, 8, "TOUCH TO PLAY"); say("touch the trackpad: slide for pitch (12 s)"); touchToPlay() }
-    // 9. Say anything (only with the screen: it needs typing).
-    if !stopRequested && !jumpToCredits && visuals { enter(.say, 9, "SAY ANYTHING"); sayAnything() }
-    // 10. Outro.
-    if !stopRequested {
-        jumpToCredits = false
-        inCredits = true
-        enter(.outro, 10, "OUTRO")
-        talk(voices[byeLine] ?? render(byeLine), text: byeLine)
-        live { $0.scene = .outro }
-        sparkle()
-        if visuals {
-            keyPressed = false
-            live { $0.waitingForKey = true }
-            while !keyPressed && !stopRequested { usleep(20_000) }
-        } else {
-            pause(1.0)
+    let script = ShowScript(rapLine: rapLine, turnLine: turnLine, byeLine: byeLine, greeting: greeting, voices: voices)
+    if visuals {
+        interactiveLoop(script: script, say: say)
+    } else {
+        for part in showParts where part.id != .sayAnything && !stopRequested && !jumpToCredits {
+            runPart(part.id, script: script, say: say)
         }
+        if !stopRequested { runOutro(script: script, visuals: false) }
     }
 
     let s = snapshot()
@@ -1540,16 +1776,24 @@ func option(_ flag: String, example: String) -> String? {
     let v = args[i + 1]; args.removeSubrange(i...(i + 1)); return v
 }
 func flag(_ f: String) -> Bool { if let i = args.firstIndex(of: f) { args.remove(at: i); return true }; return false }
+func parseVolume(_ text: String) -> Double {
+    let percent = text.hasSuffix("%")
+    guard var value = Double(percent ? String(text.dropLast()) : text) else { usageError("--volume needs a number, like: --volume 0.6") }
+    if percent || value > 1 { value /= 100 }
+    guard (0...1).contains(value) else { usageError("--volume has to be between 0 and 1 (or 0% and 100%).") }
+    return value
+}
 
 if flag("--help") || flag("-h") {
     print("""
     NO SPEAKER · a90.com presents
     Your MacBook's trackpad has no speaker. This makes it talk anyway, through its haptic motor.
 
-      nospeaker                         the show (space skips a part, q goes to the end)
+      nospeaker                         choose a demo from the menu (or run the full show)
       nospeaker "any words"             just say something
       nospeaker --sweep                 a rising tone, 100 Hz to 4 kHz
       --voice Daniel                    any voice from `say -v '?'`
+      --volume 0.6                      start at 60% volume (also: -/+ or ↑/↓ while it plays)
       --dark                            white on black instead of black on white
       --plain                           no visuals
       --external                        play through an external Magic Trackpad
@@ -1561,6 +1805,7 @@ if flag("--help") || flag("-h") {
 }
 
 voiceName = option("--voice", example: "Daniel")
+if let volumeText = option("--volume", example: "0.6") { setMasterVolume(parseVolume(volumeText)) }
 if let v = voiceName, !voiceExists(v) {
     fail("There's no voice called \"\(v)\" on this Mac.\nList the voices you have with: say -v '?'", headline: "nospeaker can't use that voice.", code: 64)
 }
